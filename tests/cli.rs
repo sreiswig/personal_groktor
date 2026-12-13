@@ -963,3 +963,38 @@ fn export_writes_rollback_snapshot_and_refuses_symlinks() {
     assert!(stderr.to_ascii_lowercase().contains("symlink"), "{stderr}");
     assert!(!real.join("data.db").exists());
 }
+
+#[test]
+fn export_missing_db_fails_without_creating_it_or_replacing_inbox() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let missing = sandbox.path("missing-dir/nope.db");
+    let inbox = sandbox.path("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let dest = inbox.join("data.db");
+    fs::write(&dest, b"GOOD-INBOX").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let ran = sandbox.run(Some(&missing), &["export", "--inbox", arg(&inbox)]);
+    let stderr = ran.expect_err(1);
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    assert!(stderr.contains("will not create"), "{stderr}");
+    assert!(stderr.contains("nope.db"), "{stderr}");
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert!(!missing.exists(), "export created {}", missing.display());
+    assert!(
+        !sandbox.path("missing-dir").exists(),
+        "export created the parent of a missing --db"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"GOOD-INBOX");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let names: Vec<_> = fs::read_dir(&inbox)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["data.db".to_string()], "{names:?}");
+}

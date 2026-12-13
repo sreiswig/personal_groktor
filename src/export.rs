@@ -4,6 +4,15 @@
 //! `VACUUM INTO` in a private directory, then published through the inbox
 //! directory fd (`openat`, `renameat`, `fsync`). The inbox path is not used
 //! again after that directory is opened.
+//!
+//! `renameat` is the commit point. Anything that fails before it leaves the
+//! existing `data.db` in place. Sidecar removal and the directory `fsync`
+//! run after the rename; a problem there is logged and does not fail the
+//! export, because `data.db` has already been replaced.
+//!
+//! The inbox temp file is mode `0640` only when its group is the inbox
+//! directory's group (a setgid inbox). Otherwise it is removed and the
+//! export fails before the snapshot bytes are copied.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +29,14 @@ pub const DEFAULT_WAREHOUSE_INBOX: &str = "/var/lib/warehouse-inbox/health";
 /// `inbox` must already exist and must not be a symlink. `inbox/data.db`,
 /// when it already exists, must be a regular file. The previous `data.db` is
 /// left in place if anything fails before `renameat`.
+///
+/// After `renameat` succeeds, this returns `Ok` even if a sidecar cannot be
+/// removed or the inbox directory cannot be fsynced. Those problems are
+/// logged. They do not roll back `data.db`.
+///
+/// The temp file's group must equal the inbox directory's group before the
+/// snapshot is copied. A setgid inbox provides that. A mismatch removes the
+/// temp file and returns an error without replacing `data.db`.
 pub fn publish_snapshot(live_db: &Path, inbox: &Path) -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -51,9 +68,10 @@ mod linux {
 
     use crate::error::{GroktorError, Result};
 
-    /// Group-readable, owner-writable. The warehouse inbox is mode `3750`
-    /// (setgid and sticky): a new file inherits the inbox group, so the loader
-    /// can read it, and the sticky bit keeps other users from unlinking it.
+    /// Group-readable, owner-writable. This is safe only when the file's
+    /// group is the inbox directory's group. A setgid inbox (`3750`) gives a
+    /// new file that group; `ensure_inbox_group` refuses any other group so
+    /// the snapshot is not left readable by the process's primary group.
     /// World has no bits. `fchmod` applies this even when umask is wider.
     const SNAPSHOT_MODE: u32 = 0o640;
     const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -208,13 +226,89 @@ mod linux {
 
         rename_over_data_db(&inbox.dir, &guard.name)?;
         guard.armed = false;
-        remove_file_sidecars(&inbox.dir)?;
-        inbox.dir.sync_all().map_err(|err| {
-            GroktorError::Message(format!(
-                "snapshot was renamed onto data.db but the inbox directory could not be fsynced: {err}"
-            ))
-        })?;
+        // Commit point: `data.db` is the new snapshot. Cleanup cannot undo
+        // the rename, so a problem is reported and the export still succeeds.
+        // A returned error still means the previous `data.db` was left unchanged.
+        finish_published_snapshot(&inbox.dir);
         Ok(())
+    }
+
+    /// Problems removing sidecars or fsyncing the inbox after `renameat`.
+    /// Each entry states that `data.db` is already the published snapshot.
+    fn post_rename_cleanup_issues(dir: &File) -> Vec<String> {
+        let mut issues = Vec::new();
+        if let Err(err) = remove_sidecars_after_publish(dir) {
+            issues.push(format!(
+                "snapshot is already published as data.db; failed to remove a sidecar: {err}"
+            ));
+        }
+        if let Err(err) = fsync_inbox_dir(dir) {
+            issues.push(format!(
+                "snapshot is already published as data.db; failed to fsync the inbox directory: {err}"
+            ));
+        }
+        issues
+    }
+
+    fn finish_published_snapshot(dir: &File) {
+        for issue in post_rename_cleanup_issues(dir) {
+            tracing::warn!("{issue}");
+        }
+    }
+
+    fn remove_sidecars_after_publish(dir: &File) -> Result<()> {
+        #[cfg(test)]
+        if post_rename_injected("sidecar") {
+            return Err(GroktorError::Message(
+                "injected sidecar cleanup failure".into(),
+            ));
+        }
+        remove_file_sidecars(dir)
+    }
+
+    fn fsync_inbox_dir(dir: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if post_rename_injected("fsync") {
+            return Err(io::Error::other("injected directory fsync failure"));
+        }
+        dir.sync_all()
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static POST_RENAME_INJECT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    }
+
+    #[cfg(test)]
+    fn post_rename_injected(kind: &str) -> bool {
+        POST_RENAME_INJECT.with(|slot| slot.get() == kind)
+    }
+
+    /// Arms a post-rename failure for the current test thread. Drop clears it.
+    #[cfg(test)]
+    struct PostRenameInject;
+
+    #[cfg(test)]
+    impl PostRenameInject {
+        fn sidecar() -> Self {
+            Self::arm("sidecar")
+        }
+
+        fn fsync() -> Self {
+            Self::arm("fsync")
+        }
+
+        fn arm(kind: &'static str) -> Self {
+            POST_RENAME_INJECT.with(|slot| slot.set(kind));
+            Self
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for PostRenameInject {
+        fn drop(&mut self) {
+            POST_RENAME_INJECT.with(|slot| slot.set(""));
+        }
     }
 
     fn open_inbox(inbox: &Path) -> Result<OpenedInbox> {
@@ -455,6 +549,12 @@ mod linux {
                         let _ = unlink_name(dir, &name);
                         return Err(err);
                     }
+                    // Before any snapshot bytes are copied into this file.
+                    if let Err(err) = ensure_inbox_group(dir, &file) {
+                        drop(file);
+                        let _ = unlink_name(dir, &name);
+                        return Err(err);
+                    }
                     return Ok((name, file));
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -553,6 +653,30 @@ mod linux {
             return Err(GroktorError::Message(format!(
                 "snapshot is not in rollback journal mode (header bytes 18 and 19 are {} and {}, expected 1 and 1)",
                 bytes[18], bytes[19]
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mode `0640` grants the file's group read access. That group is the
+    /// inbox group only when it matches the directory (setgid inheritance).
+    /// A mismatch would expose the snapshot to the process's primary group.
+    fn ensure_inbox_group(dir: &File, file: &File) -> Result<()> {
+        let dir_gid = dir
+            .metadata()
+            .map_err(|err| {
+                GroktorError::Message(format!("failed to stat the inbox directory: {err}"))
+            })?
+            .gid();
+        let file_gid = file
+            .metadata()
+            .map_err(|err| {
+                GroktorError::Message(format!("failed to stat the inbox temp file: {err}"))
+            })?
+            .gid();
+        if file_gid != dir_gid {
+            return Err(GroktorError::Message(format!(
+                "inbox temp file group is {file_gid} but the inbox directory group is {dir_gid}; refusing to publish mode 0640 health data outside the inbox group (setgid inbox required)"
             )));
         }
         Ok(())
@@ -1315,6 +1439,163 @@ mod linux {
             assert_published_ids(&inbox, vec![point.id.to_string()]);
             assert!(!inbox.join("data.db-wal").exists());
             assert_eq!(fs::read(&stale).unwrap(), b"wal-bytes");
+        }
+
+        #[test]
+        fn post_rename_cleanup_is_quiet_when_the_inbox_is_clean() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let opened = open_inbox(dir.path()).unwrap();
+            let issues = post_rename_cleanup_issues(&opened.dir);
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+
+        #[test]
+        fn post_rename_directory_sidecar_is_reported_without_failing_the_publish() {
+            let dir = tempfile::TempDir::new().unwrap();
+            fs::create_dir(dir.path().join("data.db-wal")).unwrap();
+            let opened = open_inbox(dir.path()).unwrap();
+            let issues = post_rename_cleanup_issues(&opened.dir);
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert!(
+                issues[0].contains("already published as data.db"),
+                "{issues:?}"
+            );
+            assert!(issues[0].contains("sidecar"), "{issues:?}");
+            assert!(dir.path().join("data.db-wal").is_dir());
+        }
+
+        #[test]
+        fn post_rename_directory_fsync_failure_is_reported_without_failing() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let opened = open_inbox(dir.path()).unwrap();
+            let _inject = PostRenameInject::fsync();
+            let issues = post_rename_cleanup_issues(&opened.dir);
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert!(
+                issues[0].contains("already published as data.db"),
+                "{issues:?}"
+            );
+            assert!(issues[0].contains("fsync"), "{issues:?}");
+        }
+
+        #[test]
+        fn post_rename_cleanup_failure_still_publishes_the_snapshot() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let live = dir.path().join("live.db");
+            let store = Store::open(&live).unwrap();
+            let point = insert_point(&store, 11.0);
+            let inbox = dir.path().join("inbox");
+            fs::create_dir(&inbox).unwrap();
+            let dest = inbox.join("data.db");
+            fs::write(&dest, b"OLD-SNAPSHOT").unwrap();
+            fs::write(inbox.join("data.db-wal"), b"old-wal").unwrap();
+
+            {
+                let _inject = PostRenameInject::sidecar();
+                let published = publish_snapshot(&live, &inbox)
+                    .expect("sidecar cleanup after rename must not fail the export");
+                assert_eq!(published, dest);
+            }
+            let published_bytes = fs::read(&dest).unwrap();
+            assert_ne!(published_bytes, b"OLD-SNAPSHOT");
+            assert_eq!(header_pair(&dest), (1, 1));
+            assert_eq!(fs::read(inbox.join("data.db-wal")).unwrap(), b"old-wal");
+            assert!(dot_tmps(&inbox).is_empty(), "{:?}", dot_tmps(&inbox));
+
+            {
+                let _inject = PostRenameInject::fsync();
+                publish_snapshot(&live, &inbox)
+                    .expect("directory fsync after rename must not fail the export");
+            }
+            assert!(!inbox.join("data.db-wal").exists());
+            assert_published_ids(&inbox, vec![point.id.to_string()]);
+            assert!(dot_tmps(&inbox).is_empty(), "{:?}", dot_tmps(&inbox));
+        }
+
+        #[test]
+        fn inbox_temp_group_must_match_the_inbox_directory() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let opened = open_inbox(dir.path()).unwrap();
+            let (name, file) = create_inbox_temp(&opened.dir).unwrap();
+            let dir_gid = opened.dir.metadata().unwrap().gid();
+            assert_eq!(file.metadata().unwrap().gid(), dir_gid);
+            drop(file);
+            assert_eq!(
+                mode_of(&dir.path().join(name.to_str().unwrap())),
+                SNAPSHOT_MODE
+            );
+            unlink_name(&opened.dir, &name).unwrap();
+            assert!(
+                dot_tmps(dir.path()).is_empty(),
+                "{:?}",
+                dot_tmps(dir.path())
+            );
+
+            let other = supplementary_gid().expect("a supplementary group");
+            let inbox = dir.path().join("inbox");
+            fs::create_dir(&inbox).unwrap();
+            let dest = inbox.join("data.db");
+            fs::write(&dest, b"KEEP").unwrap();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
+            chown_group(&inbox, other);
+            fs::set_permissions(&inbox, fs::Permissions::from_mode(0o750)).unwrap();
+            assert_eq!(fs::metadata(&inbox).unwrap().gid(), other);
+            assert_eq!(
+                fs::metadata(&inbox).unwrap().permissions().mode() & 0o2000,
+                0
+            );
+
+            let live = dir.path().join("live.db");
+            let store = Store::open(&live).unwrap();
+            let point = insert_point(&store, 5.0);
+            let err = publish_snapshot(&live, &inbox).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("outside the inbox group"), "{text}");
+            assert!(text.contains(&other.to_string()), "{text}");
+            assert_eq!(fs::read(&dest).unwrap(), b"KEEP");
+            assert_eq!(mode_of(&dest), 0o640);
+            assert!(dot_tmps(&inbox).is_empty(), "{:?}", dot_tmps(&inbox));
+
+            fs::set_permissions(&inbox, fs::Permissions::from_mode(0o3750)).unwrap();
+            let inbox_meta = fs::metadata(&inbox).unwrap();
+            assert_eq!(
+                inbox_meta.gid(),
+                other,
+                "setgid chmod dropped the inbox group"
+            );
+            assert_ne!(
+                inbox_meta.permissions().mode() & 0o2000,
+                0,
+                "setgid bit was cleared"
+            );
+            publish_snapshot(&live, &inbox).unwrap();
+            assert_published_ids(&inbox, vec![point.id.to_string()]);
+            let published_gid = fs::metadata(&dest).unwrap().gid();
+            assert_eq!(published_gid, other);
+            assert_ne!(published_gid, unsafe { libc::getegid() });
+        }
+
+        fn supplementary_gid() -> Option<u32> {
+            let egid = unsafe { libc::getegid() };
+            let mut buf = [0u32; 128];
+            let n = unsafe { libc::getgroups(buf.len() as i32, buf.as_mut_ptr()) };
+            if n < 0 {
+                return None;
+            }
+            buf[..n as usize].iter().copied().find(|gid| *gid != egid)
+        }
+
+        fn chown_group(path: &Path, gid: u32) {
+            let c_path = c_path(path).unwrap();
+            let rc = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, gid) };
+            assert_eq!(
+                rc,
+                0,
+                "chown {}:{} failed: {}",
+                path.display(),
+                gid,
+                io::Error::last_os_error()
+            );
         }
 
         #[test]

@@ -642,10 +642,36 @@ fn cmd_lab(db: Option<PathBuf>, action: LabCmd) -> personal_groktor::Result<()> 
 }
 
 fn cmd_export(db: Option<PathBuf>, inbox: PathBuf) -> personal_groktor::Result<()> {
-    let store = open_store(db)?;
+    let live = db.unwrap_or_else(default_db_path);
+    // `Store::open` creates and migrates a missing path. A mistyped `--db`
+    // must fail here, before that empty database can replace the inbox snapshot.
+    require_existing_db(&live)?;
+    let store = open_store(Some(live))?;
     let dest = export::publish_snapshot(store.path(), &inbox)?;
     println!("Wrote warehouse snapshot to {}", dest.display());
     Ok(())
+}
+
+/// `metadata` plus `is_file`: a missing path, a directory, or a broken symlink
+/// is not a database this command may create.
+fn require_existing_db(live: &std::path::Path) -> personal_groktor::Result<()> {
+    match std::fs::metadata(live) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(GroktorError::Message(format!(
+            "database is not a regular file: {}; export will not create one",
+            live.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(GroktorError::Message(format!(
+                "database does not exist: {}; export will not create one",
+                live.display()
+            )))
+        }
+        Err(err) => Err(GroktorError::Message(format!(
+            "failed to inspect database {}: {err}",
+            live.display()
+        ))),
+    }
 }
 
 fn cmd_status(db: Option<PathBuf>) -> personal_groktor::Result<()> {
