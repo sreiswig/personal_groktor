@@ -5,9 +5,10 @@
 //! Success paths never pass `--llm`. The LLM tests only omit configuration,
 //! which returns before an HTTP client is built.
 
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
@@ -92,8 +93,8 @@ impl Captured {
             self.stdout, self.stderr
         );
         assert!(
-            self.stderr.is_empty(),
-            "expected empty stderr\nstdout:\n{}\nstderr:\n{}",
+            stderr_is_only_tracing(&self.stderr),
+            "expected no stderr besides tracing logs\nstdout:\n{}\nstderr:\n{}",
             self.stdout,
             self.stderr
         );
@@ -125,6 +126,23 @@ impl Captured {
     }
 }
 
+/// `tracing_subscriber` writes to stderr. A successful command may log there.
+/// Anything else on stderr is a problem.
+fn stderr_is_only_tracing(stderr: &str) -> bool {
+    stderr.lines().all(|line| {
+        let line = line.trim();
+        if line.is_empty() {
+            return true;
+        }
+        let Some((_, rest)) = line.split_once("  ") else {
+            return false;
+        };
+        ["INFO ", "WARN ", "ERROR ", "DEBUG ", "TRACE "]
+            .iter()
+            .any(|level| rest.starts_with(level))
+    })
+}
+
 fn utf8(label: &str, bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|err| panic!("{label} was not utf-8: {err}"))
 }
@@ -143,17 +161,22 @@ fn ingest_examples(sandbox: &Sandbox) {
     let csv = example("sample_metrics.csv");
     let loaded = sandbox.groktor(&["ingest", arg(&csv)]);
     let stdout = loaded.expect_ok();
-    assert!(stdout.contains("count=40"), "{stdout}");
+    assert!(
+        loaded.stderr.contains("count=40"),
+        "ingest log should be on stderr:\n{}",
+        loaded.stderr
+    );
     assert!(
         stdout.contains("Ingested 40 row(s)") && stdout.contains("40 new metric(s) stored"),
         "{stdout}"
     );
     assert!(stdout.contains("0 parse error(s)"), "{stdout}");
+    assert!(!stdout.contains("count=40"), "{stdout}");
 
     let json = example("sample_metrics.json");
     let loaded = sandbox.groktor(&["ingest", arg(&json)]);
     let stdout = loaded.expect_ok();
-    assert!(stdout.contains("count=3"), "{stdout}");
+    assert!(loaded.stderr.contains("count=3"), "{}", loaded.stderr);
     assert!(
         stdout.contains("Ingested 3 row(s)") && stdout.contains("3 new metric(s) stored"),
         "{stdout}"
@@ -171,7 +194,7 @@ fn help_and_version_succeed_without_creating_a_database() {
         stdout.contains("Turn personal health exports into clear, actionable wellbeing insight")
     );
     for name in [
-        "ingest", "analyze", "brief", "digest", "note", "lab", "status",
+        "ingest", "analyze", "brief", "digest", "note", "lab", "status", "export",
     ] {
         assert!(stdout.contains(name), "help missing {name}:\n{stdout}");
     }
@@ -194,7 +217,7 @@ fn help_and_version_succeed_without_creating_a_database() {
     assert!(via_help.expect_ok().contains("Usage:"));
 
     for command in [
-        "ingest", "analyze", "brief", "digest", "note", "lab", "status",
+        "ingest", "analyze", "brief", "digest", "note", "lab", "status", "export",
     ] {
         let out = sandbox.run(None, &[command, "--help"]);
         let stdout = out.expect_ok();
@@ -574,7 +597,7 @@ fn missing_file_malformed_csv_and_bad_json_fail() {
 fn non_finite_csv_values_are_rejected_and_reported() {
     // CSV `NaN` / `inf` spellings parse as f64. Ingest keeps the finite rows,
     // logs one warning per rejected row, and exits 0. The warning text is the
-    // readable rejection; tracing writes it to stdout.
+    // readable rejection; tracing writes it to stderr.
     let sandbox = Sandbox::new();
     let csv = sandbox.write(
         "non-finite.csv",
@@ -596,20 +619,22 @@ date,metric,value,unit,source
 
     let ingested = sandbox.groktor(&["ingest", arg(&csv)]);
     let stdout = ingested.expect_ok();
-    assert!(stdout.contains("non-finite value NaN"), "{stdout}");
-    assert!(stdout.contains("non-finite value inf"), "{stdout}");
-    assert!(stdout.contains("non-finite value -inf"), "{stdout}");
-    let warnings = stdout
+    let logs = &ingested.stderr;
+    assert!(logs.contains("non-finite value NaN"), "{logs}");
+    assert!(logs.contains("non-finite value inf"), "{logs}");
+    assert!(logs.contains("non-finite value -inf"), "{logs}");
+    let warnings = logs
         .lines()
         .filter(|line| line.contains("non-finite value"))
         .count();
-    assert_eq!(warnings, 9, "{stdout}");
+    assert_eq!(warnings, 9, "{logs}");
     assert!(
         stdout.contains("11 row(s)")
             && stdout.contains("2 new metric(s) stored (9 parse error(s))"),
         "{stdout}"
     );
-    for line in stdout.lines().filter(|line| line.contains("non-finite")) {
+    assert!(!stdout.contains("non-finite value"), "{stdout}");
+    for line in logs.lines().filter(|line| line.contains("non-finite")) {
         assert!(
             !line.chars().any(|c| c.is_control()),
             "warning must stay one readable line: {line:?}"
@@ -636,12 +661,14 @@ date,metric,value,unit,source
         "{stdout}"
     );
     assert_eq!(
-        stdout
+        ingested
+            .stderr
             .lines()
             .filter(|line| line.contains("non-finite value"))
             .count(),
         3,
-        "{stdout}"
+        "{}",
+        ingested.stderr
     );
     assert!(empty
         .groktor(&["status"])
@@ -692,19 +719,24 @@ fn control_characters_in_ingest_errors_are_escaped() {
 
     let ingested = sandbox.groktor(&["ingest", arg(&csv)]);
     let stdout = ingested.expect_ok();
+    let logs = &ingested.stderr;
     assert!(
-        stdout.contains(r"non-finite value NaN for metric 'rhr\nforged\u{1b}[2J'"),
-        "{stdout}"
+        logs.contains(r"non-finite value NaN for metric 'rhr\nforged\u{1b}[2J'"),
+        "{logs}"
     );
     assert!(
-        stdout.contains(r"unrecognized date: 2026-08-01\nINFO forged"),
-        "{stdout}"
+        logs.contains(r"unrecognized date: 2026-08-01\nINFO forged"),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains('\u{1b}'),
+        "raw ESC must not reach the log: {logs:?}"
     );
     assert!(
         !stdout.contains('\u{1b}'),
-        "raw ESC must not reach the log: {stdout:?}"
+        "raw ESC must not reach stdout: {stdout:?}"
     );
-    for line in stdout.lines() {
+    for line in logs.lines().chain(stdout.lines()) {
         assert!(
             !line.chars().any(|c| c.is_control()),
             "log line contains a raw control: {line:?}"
@@ -896,4 +928,288 @@ fn llm_switches_fail_closed_without_calling_a_backend() {
         !stderr.contains("connection") && !stderr.contains("timed out"),
         "model is required before any request:\n{stderr}"
     );
+}
+
+#[test]
+fn export_writes_rollback_snapshot_and_refuses_symlinks() {
+    let sandbox = Sandbox::new();
+    let csv = example("sample_metrics.csv");
+    sandbox.groktor(&["ingest", arg(&csv)]).expect_ok();
+
+    let help = sandbox.groktor(&["export", "--help"]);
+    let help_out = help.expect_ok();
+    assert!(help_out.contains("GROKTOR_EXPORT_INBOX"), "{help_out}");
+    assert!(help_out.contains("--inbox"), "{help_out}");
+
+    let inbox = sandbox.path("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let exported = sandbox.groktor(&["export", "--inbox", arg(&inbox)]);
+    let stdout = exported.expect_ok();
+    let dest = inbox.join("data.db");
+    assert!(stdout.contains(&dest.display().to_string()), "{stdout}");
+    let bytes = fs::read(&dest).unwrap();
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+    assert_eq!((bytes[18], bytes[19]), (1, 1));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(!inbox.join(format!("data.db{suffix}")).exists(), "{suffix}");
+    }
+    for entry in fs::read_dir(&inbox).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(!(name.starts_with('.') && name.ends_with(".tmp")), "{name}");
+    }
+    let live = fs::read(sandbox.db()).unwrap();
+    assert_eq!((live[18], live[19]), (2, 2));
+
+    let via_env = sandbox.path("inbox-env");
+    fs::create_dir(&via_env).unwrap();
+    let mut cmd = sandbox.command();
+    cmd.arg("--db").arg(sandbox.db());
+    cmd.env("GROKTOR_EXPORT_INBOX", &via_env);
+    cmd.arg("export");
+    let from_env = Captured::from(cmd.output().expect("spawn"));
+    from_env.expect_ok();
+    let env_bytes = fs::read(via_env.join("data.db")).unwrap();
+    assert_eq!((env_bytes[18], env_bytes[19]), (1, 1));
+
+    let secret = sandbox.path("secret.db");
+    fs::write(&secret, b"do-not-touch").unwrap();
+    let link_inbox = sandbox.path("link-inbox");
+    fs::create_dir(&link_inbox).unwrap();
+    std::os::unix::fs::symlink(&secret, link_inbox.join("data.db")).unwrap();
+    let refused = sandbox.groktor(&["export", "--inbox", arg(&link_inbox)]);
+    let stderr = refused.expect_err(1);
+    assert!(stderr.to_ascii_lowercase().contains("symlink"), "{stderr}");
+    assert_eq!(fs::read(&secret).unwrap(), b"do-not-touch");
+    assert!(fs::symlink_metadata(link_inbox.join("data.db"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let real = sandbox.path("real-inbox");
+    fs::create_dir(&real).unwrap();
+    let inbox_link = sandbox.path("inbox-link");
+    std::os::unix::fs::symlink(&real, &inbox_link).unwrap();
+    let refused_dir = sandbox.groktor(&["export", "--inbox", arg(&inbox_link)]);
+    let stderr = refused_dir.expect_err(1);
+    assert!(stderr.to_ascii_lowercase().contains("symlink"), "{stderr}");
+    assert!(!real.join("data.db").exists());
+}
+
+#[test]
+fn export_missing_db_fails_without_creating_it_or_replacing_inbox() {
+    let sandbox = Sandbox::new();
+    let missing = sandbox.path("missing-dir/nope.db");
+    let inbox = sandbox.path("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let dest = inbox.join("data.db");
+    fs::write(&dest, b"GOOD-INBOX").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let ran = sandbox.run(Some(&missing), &["export", "--inbox", arg(&inbox)]);
+    let stderr = ran.expect_err(1);
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    assert!(stderr.contains("will not create"), "{stderr}");
+    assert!(stderr.contains("nope.db"), "{stderr}");
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert!(!missing.exists(), "export created {}", missing.display());
+    assert!(
+        !sandbox.path("missing-dir").exists(),
+        "export created the parent of a missing --db"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"GOOD-INBOX");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let names: Vec<_> = fs::read_dir(&inbox)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["data.db".to_string()], "{names:?}");
+}
+
+fn inbox_with_sentinel(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let inbox = sandbox.path(name);
+    fs::create_dir(&inbox).unwrap();
+    let dest = inbox.join("data.db");
+    fs::write(&dest, b"GOOD-INBOX").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
+    inbox
+}
+
+fn assert_source_and_inbox_untouched(source: &Path, source_bytes: &[u8], inbox: &Path) {
+    assert_eq!(fs::read(source).unwrap(), source_bytes);
+    assert_eq!(
+        fs::metadata(source).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = source.as_os_str().to_os_string();
+        name.push(suffix);
+        assert!(
+            !PathBuf::from(&name).exists(),
+            "export created sidecar {suffix}"
+        );
+    }
+    let dest = inbox.join("data.db");
+    assert_eq!(fs::read(&dest).unwrap(), b"GOOD-INBOX");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let extras: Vec<_> = fs::read_dir(inbox)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "data.db")
+        .collect();
+    assert!(extras.is_empty(), "{extras:?}");
+}
+
+#[test]
+fn export_empty_db_does_not_mutate_source_or_inbox() {
+    let sandbox = Sandbox::new();
+    let source = sandbox.path("empty.db");
+    fs::write(&source, b"").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let inbox = inbox_with_sentinel(&sandbox, "inbox-empty");
+
+    let ran = sandbox.run(Some(&source), &["export", "--inbox", arg(&inbox)]);
+    let stderr = ran.expect_err(1);
+    assert!(
+        stderr.contains("empty") && stderr.contains("0 bytes"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("will not modify"), "{stderr}");
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert_source_and_inbox_untouched(&source, b"", &inbox);
+}
+
+#[test]
+fn export_unrelated_sqlite_does_not_mutate_source_or_inbox() {
+    let sandbox = Sandbox::new();
+    let source = sandbox.path("other.db");
+    {
+        let conn = rusqlite::Connection::open(&source).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE unrelated (id INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO unrelated (note) VALUES ('keep');",
+        )
+        .unwrap();
+    }
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let bytes = fs::read(&source).unwrap();
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+    let inbox = inbox_with_sentinel(&sandbox, "inbox-other");
+
+    let ran = sandbox.run(Some(&source), &["export", "--inbox", arg(&inbox)]);
+    let stderr = ran.expect_err(1);
+    assert!(
+        stderr.contains("not a personal_groktor database"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("missing"), "{stderr}");
+    assert!(stderr.contains("will not modify"), "{stderr}");
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert_source_and_inbox_untouched(&source, &bytes, &inbox);
+    let kept = rusqlite::Connection::open(&source).unwrap();
+    let note: String = kept
+        .query_row("SELECT note FROM unrelated", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(note, "keep");
+}
+
+#[test]
+fn export_non_sqlite_file_does_not_mutate_source_or_inbox() {
+    let sandbox = Sandbox::new();
+    let source = sandbox.write("notes.db", b"this is not sqlite");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let bytes = fs::read(&source).unwrap();
+    let inbox = inbox_with_sentinel(&sandbox, "inbox-text");
+
+    let ran = sandbox.run(Some(&source), &["export", "--inbox", arg(&inbox)]);
+    let stderr = ran.expect_err(1);
+    assert!(stderr.contains("not a SQLite database"), "{stderr}");
+    assert!(stderr.contains("will not modify"), "{stderr}");
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert_source_and_inbox_untouched(&source, &bytes, &inbox);
+}
+
+#[test]
+fn ingest_info_logs_go_to_stderr_not_stdout() {
+    let sandbox = Sandbox::new();
+    let csv = example("sample_metrics.csv");
+    let mut cmd = sandbox.command();
+    cmd.env("RUST_LOG", "info");
+    cmd.arg("--db").arg(sandbox.db());
+    cmd.args(["ingest", arg(&csv)]);
+    let ran = Captured::from(cmd.output().expect("spawn"));
+    assert_eq!(ran.code, 0, "stderr:\n{}", ran.stderr);
+    assert!(ran.stdout.contains("Ingested 40"), "{}", ran.stdout);
+    assert!(
+        !ran.stdout.contains("INFO") && !ran.stdout.contains("loaded CSV"),
+        "tracing leaked onto stdout:\n{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stderr.contains("loaded CSV metrics"),
+        "expected the ingest log on stderr:\n{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn export_closed_stdout_still_exits_zero_after_publish() {
+    let sandbox = Sandbox::new();
+    let csv = example("sample_metrics.csv");
+    sandbox.groktor(&["ingest", arg(&csv)]).expect_ok();
+    let inbox = sandbox.path("inbox-pipe");
+    fs::create_dir(&inbox).unwrap();
+
+    let mut cmd = sandbox.command();
+    cmd.arg("--db").arg(sandbox.db());
+    cmd.args(["export", "--inbox", arg(&inbox)]);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn");
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.to_ascii_lowercase().contains("panic"), "{stderr}");
+    let bytes = fs::read(inbox.join("data.db")).unwrap();
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+    assert_eq!((bytes[18], bytes[19]), (1, 1));
+}
+
+#[test]
+fn export_full_stdout_warns_and_still_exits_zero() {
+    let sandbox = Sandbox::new();
+    let csv = example("sample_metrics.csv");
+    sandbox.groktor(&["ingest", arg(&csv)]).expect_ok();
+    let inbox = sandbox.path("inbox-full");
+    fs::create_dir(&inbox).unwrap();
+    let full = File::options().write(true).open("/dev/full").unwrap();
+
+    let mut cmd = sandbox.command();
+    cmd.arg("--db").arg(sandbox.db());
+    cmd.args(["export", "--inbox", arg(&inbox)]);
+    cmd.stdout(Stdio::from(full));
+    let ran = Captured::from(cmd.output().expect("spawn"));
+    assert_eq!(
+        ran.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        ran.stdout, ran.stderr
+    );
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert!(ran.stderr.contains("warning"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("published"), "{}", ran.stderr);
+    assert!(
+        !ran.stderr.to_ascii_lowercase().contains("panic"),
+        "{}",
+        ran.stderr
+    );
+    let bytes = fs::read(inbox.join("data.db")).unwrap();
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+    assert_eq!((bytes[18], bytes[19]), (1, 1));
 }
