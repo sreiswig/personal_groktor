@@ -115,8 +115,13 @@ fn sleep_debt(series: &Series) -> Vec<Finding> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    // `BTreeMap` keys are unique and sorted, so a 2-day span means the
+    // three recorded nights are calendar-adjacent (no missing days).
     let days: Vec<_> = sleep.keys().copied().collect();
     for window in days.windows(3) {
+        if window[2] - window[0] != chrono::Duration::days(2) {
+            continue;
+        }
         let vals: Vec<f64> = window
             .iter()
             .filter_map(|d| sleep.get(d).copied())
@@ -293,6 +298,62 @@ mod tests {
         series.insert(MetricKind::SleepDurationHours, sleep);
         let findings = run_rules(&series);
         assert!(findings.iter().any(|f| f.rule_id == "sleep_debt_3d"));
+    }
+
+    fn sleep_only(nights: &[(NaiveDate, f64)]) -> Series {
+        let mut sleep = BTreeMap::new();
+        for (day, hours) in nights {
+            sleep.insert(*day, *hours);
+        }
+        let mut series = BTreeMap::new();
+        series.insert(MetricKind::SleepDurationHours, sleep);
+        series
+    }
+
+    fn sleep_debt_findings(series: &Series) -> Vec<Finding> {
+        run_rules(series)
+            .into_iter()
+            .filter(|f| f.rule_id == "sleep_debt_3d")
+            .collect()
+    }
+
+    #[test]
+    fn sleep_debt_ignores_short_nights_with_calendar_gaps() {
+        // Aug 1, Aug 3, Aug 5: three short nights, none of them adjacent.
+        let findings = sleep_debt_findings(&sleep_only(&[(d(1), 5.5), (d(3), 5.0), (d(5), 4.5)]));
+        assert!(
+            findings.is_empty(),
+            "gapped nights are not 3 consecutive days: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn sleep_debt_ignores_gap_after_two_consecutive_short_nights() {
+        // Aug 1 and Aug 2 short, Aug 3 missing, Aug 4 short.
+        let findings = sleep_debt_findings(&sleep_only(&[(d(1), 5.5), (d(2), 5.0), (d(4), 4.5)]));
+        assert!(
+            findings.is_empty(),
+            "a missing day breaks the 3-day streak: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn sleep_debt_fires_on_three_consecutive_short_nights() {
+        let findings = sleep_debt_findings(&sleep_only(&[(d(1), 5.5), (d(2), 5.0), (d(3), 4.5)]));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].day, d(3));
+        assert!(findings[0].detail.contains("3 consecutive days ending"));
+        assert!(findings[0].detail.contains(&d(3).to_string()));
+    }
+
+    #[test]
+    fn sleep_debt_fires_across_month_boundary() {
+        let jan31 = NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+        let feb1 = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+        let feb2 = NaiveDate::from_ymd_opt(2026, 2, 2).unwrap();
+        let findings = sleep_debt_findings(&sleep_only(&[(jan31, 5.5), (feb1, 5.0), (feb2, 4.5)]));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].day, feb2);
     }
 
     #[test]
