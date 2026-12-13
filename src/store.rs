@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{GroktorError, Result};
@@ -21,10 +21,38 @@ pub struct Store {
 /// Files SQLite may create next to the DB (WAL mode uses `-wal` / `-shm`).
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// Tables `migrate` creates. Export requires every one of them to exist already.
+const GROKTOR_TABLES: [&str; 6] = [
+    "metrics",
+    "findings",
+    "annotations",
+    "experiments",
+    "experiment_days",
+    "digests",
+];
+
 /// `:memory:` and `file:` URIs are not plain paths to pre-create.
 fn is_on_disk_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
     !(s.is_empty() || s == ":memory:" || s.starts_with("file:"))
+}
+
+fn require_sqlite_header(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        GroktorError::Message(format!(
+            "failed to read database {}: {err}; export will not modify it",
+            path.display()
+        ))
+    })?;
+    let mut hdr = [0u8; 16];
+    if file.read_exact(&mut hdr).is_err() || &hdr != b"SQLite format 3\0" {
+        return Err(GroktorError::Message(format!(
+            "database {} is not a SQLite database; export will not modify it",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
@@ -56,6 +84,68 @@ impl Store {
         let store = Self { conn, path };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Open an existing health DB without creating, migrating, or changing it.
+    ///
+    /// The connection is `SQLITE_OPEN_READ_ONLY` (no `CREATE`) and `query_only`.
+    /// This does not run `migrate` and does not set `journal_mode`. A missing
+    /// path, a 0-byte file, a non-SQLite file, or a SQLite file that lacks the
+    /// groktor tables is an error.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !is_on_disk_path(path) {
+            return Err(GroktorError::Message(
+                "export requires an on-disk database path; export will not create one".into(),
+            ));
+        }
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(GroktorError::Message(format!(
+                    "database does not exist: {}; export will not create one",
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(GroktorError::Message(format!(
+                    "failed to inspect database {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        if !meta.is_file() {
+            return Err(GroktorError::Message(format!(
+                "database is not a regular file: {}; export will not create one",
+                path.display()
+            )));
+        }
+        if meta.len() == 0 {
+            return Err(GroktorError::Message(format!(
+                "database is empty (0 bytes): {}; export will not modify it",
+                path.display()
+            )));
+        }
+        require_sqlite_header(path)?;
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
+                GroktorError::Message(format!(
+                    "failed to open database read-only ({}): {err}; export will not modify it",
+                    path.display()
+                ))
+            })?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|err| {
+                GroktorError::Message(format!(
+                    "failed to open database read-only ({}): {err}; export will not modify it",
+                    path.display()
+                ))
+            })?;
+        Self::require_groktor_schema(&conn, path)?;
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -155,6 +245,35 @@ impl Store {
             "#,
         )?;
         Ok(())
+    }
+
+    fn require_groktor_schema(conn: &Connection, path: &Path) -> Result<()> {
+        let mut missing = Vec::new();
+        for table in GROKTOR_TABLES {
+            let present: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .map_err(|err| {
+                    GroktorError::Message(format!(
+                        "failed to read the schema of {}: {err}; export will not modify it",
+                        path.display()
+                    ))
+                })?;
+            if present == 0 {
+                missing.push(table);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(GroktorError::Message(format!(
+            "database {} is not a personal_groktor database (missing {}); export will not modify it",
+            path.display(),
+            missing.join(", ")
+        )))
     }
 
     // ── Metrics ──────────────────────────────────────────────────────────────
@@ -1202,5 +1321,94 @@ mod tests {
         let got = store.get_digest(day, "day").unwrap().expect("cached");
         assert_eq!(got.llm_backend, None);
         assert_eq!(got.llm_narrative, None);
+    }
+
+    fn db_family(path: &std::path::Path) -> (Vec<u8>, Vec<String>) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut sidecars = Vec::new();
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            if std::path::PathBuf::from(&name).exists() {
+                sidecars.push(suffix.to_string());
+            }
+        }
+        (bytes, sidecars)
+    }
+
+    #[test]
+    fn open_read_only_rejects_an_empty_file_without_writing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("empty.db");
+        std::fs::write(&path, b"").unwrap();
+        let err = match Store::open_read_only(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("empty database was opened"),
+        };
+        let text = err.to_string();
+        assert!(text.contains("empty") && text.contains("0 bytes"), "{text}");
+        assert!(text.contains("will not modify"), "{text}");
+        let (bytes, sidecars) = db_family(&path);
+        assert!(bytes.is_empty());
+        assert!(sidecars.is_empty(), "{sidecars:?}");
+    }
+
+    #[test]
+    fn open_read_only_rejects_an_unrelated_sqlite_file_without_writing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("other.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE unrelated (id INTEGER PRIMARY KEY, note TEXT);
+                 INSERT INTO unrelated (note) VALUES ('keep');",
+            )
+            .unwrap();
+        }
+        let (before, sidecars_before) = db_family(&path);
+        assert!(before.len() > 16, "expected a real sqlite file");
+        assert_eq!(&before[..16], b"SQLite format 3\0");
+        assert!(sidecars_before.is_empty(), "{sidecars_before:?}");
+
+        let err = match Store::open_read_only(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("unrelated database was opened"),
+        };
+        let text = err.to_string();
+        assert!(text.contains("not a personal_groktor database"), "{text}");
+        assert!(text.contains("missing"), "{text}");
+        assert!(text.contains("metrics"), "{text}");
+        assert!(text.contains("will not modify"), "{text}");
+        let (after, sidecars_after) = db_family(&path);
+        assert_eq!(after, before);
+        assert_eq!(sidecars_after, sidecars_before);
+    }
+
+    #[test]
+    fn open_read_only_reads_a_groktor_database_without_changing_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("live.db");
+        let created = Store::open(&path).unwrap();
+        assert_eq!(created.metric_count().unwrap(), 0);
+        drop(created);
+        let (before, _) = db_family(&path);
+        assert_eq!(&before[..16], b"SQLite format 3\0");
+        assert_eq!(
+            (before[18], before[19]),
+            (2, 2),
+            "live database left WAL mode"
+        );
+
+        let opened = Store::open_read_only(&path).unwrap();
+        assert_eq!(opened.metric_count().unwrap(), 0);
+        let mode: String = opened
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        drop(opened);
+
+        let (after, _) = db_family(&path);
+        assert_eq!(after, before, "read-only open rewrote the database file");
     }
 }

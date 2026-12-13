@@ -415,26 +415,36 @@ mod linux {
         Ok(())
     }
 
+    /// Remove every regular-file or symlink sidecar. A failure on one name
+    /// does not skip the rest; the combined failure is returned at the end.
     fn remove_file_sidecars(dir: &File) -> Result<()> {
+        let mut failures = Vec::new();
         for suffix in SIDECAR_SUFFIXES {
             let name = sidecar_cstr(suffix);
-            match fstat_name(dir, &name)? {
-                None => {}
-                Some(st) if is_reg(&st) || is_lnk(&st) => {
-                    unlink_name(dir, &name).map_err(|err| {
-                        GroktorError::Message(format!(
+            match fstat_name(dir, &name) {
+                Ok(None) => {}
+                Ok(Some(st)) if is_reg(&st) || is_lnk(&st) => {
+                    if let Err(err) = unlink_name(dir, &name) {
+                        failures.push(format!(
                             "failed to remove sidecar data.db{suffix} without following it: {err}"
-                        ))
-                    })?;
+                        ));
+                    }
                 }
-                Some(_) => {
-                    return Err(GroktorError::Message(format!(
+                Ok(Some(_)) => {
+                    failures.push(format!(
                         "sidecar data.db{suffix} is not a regular file; left it in place"
-                    )));
+                    ));
+                }
+                Err(err) => {
+                    failures.push(format!("failed to inspect sidecar data.db{suffix}: {err}"));
                 }
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(GroktorError::Message(failures.join("; ")))
+        }
     }
 
     fn vacuum_into(live_db: &Path, dest: &Path, started: Instant) -> Result<()> {
@@ -1595,6 +1605,25 @@ mod linux {
                 path.display(),
                 gid,
                 io::Error::last_os_error()
+            );
+        }
+
+        #[test]
+        fn remove_file_sidecars_continues_after_an_unlinkable_name() {
+            let dir = tempfile::TempDir::new().unwrap();
+            fs::create_dir(dir.path().join("data.db-wal")).unwrap();
+            fs::create_dir(dir.path().join("data.db-shm")).unwrap();
+            fs::write(dir.path().join("data.db-journal"), b"journal").unwrap();
+            let opened = open_inbox(dir.path()).unwrap();
+            let err = remove_file_sidecars(&opened.dir).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("data.db-wal"), "{text}");
+            assert!(text.contains("data.db-shm"), "{text}");
+            assert!(dir.path().join("data.db-wal").is_dir());
+            assert!(dir.path().join("data.db-shm").is_dir());
+            assert!(
+                !dir.path().join("data.db-journal").exists(),
+                "a later sidecar should still be removed"
             );
         }
 

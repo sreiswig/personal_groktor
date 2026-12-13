@@ -244,6 +244,7 @@ async fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 
     if let Err(e) = run().await {
@@ -643,34 +644,33 @@ fn cmd_lab(db: Option<PathBuf>, action: LabCmd) -> personal_groktor::Result<()> 
 
 fn cmd_export(db: Option<PathBuf>, inbox: PathBuf) -> personal_groktor::Result<()> {
     let live = db.unwrap_or_else(default_db_path);
-    // `Store::open` creates and migrates a missing path. A mistyped `--db`
-    // must fail here, before that empty database can replace the inbox snapshot.
-    require_existing_db(&live)?;
-    let store = open_store(Some(live))?;
+    // Read-only: do not create, migrate, or change journal mode on `live`.
+    let store = Store::open_read_only(&live)?;
     let dest = export::publish_snapshot(store.path(), &inbox)?;
-    println!("Wrote warehouse snapshot to {}", dest.display());
+    // `data.db` is already published. A stdout failure must not change that.
+    write_published_line(&dest, std::io::stdout(), std::io::stderr());
     Ok(())
 }
 
-/// `metadata` plus `is_file`: a missing path, a directory, or a broken symlink
-/// is not a database this command may create.
-fn require_existing_db(live: &std::path::Path) -> personal_groktor::Result<()> {
-    match std::fs::metadata(live) {
-        Ok(meta) if meta.is_file() => Ok(()),
-        Ok(_) => Err(GroktorError::Message(format!(
-            "database is not a regular file: {}; export will not create one",
-            live.display()
-        ))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err(GroktorError::Message(format!(
-                "database does not exist: {}; export will not create one",
-                live.display()
-            )))
+/// Write the success line. `BrokenPipe` is ignored. Any other stdout error is
+/// reported on `err` and still counts as success, because the snapshot is published.
+fn write_published_line(
+    dest: &std::path::Path,
+    mut out: impl std::io::Write,
+    mut err: impl std::io::Write,
+) {
+    let wrote =
+        writeln!(out, "Wrote warehouse snapshot to {}", dest.display()).and_then(|()| out.flush());
+    if let Err(error) = wrote {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            return;
         }
-        Err(err) => Err(GroktorError::Message(format!(
-            "failed to inspect database {}: {err}",
-            live.display()
-        ))),
+        let _ = writeln!(
+            err,
+            "warning: warehouse snapshot was published to {} but the success line could not be written: {error}",
+            dest.display()
+        );
+        let _ = err.flush();
     }
 }
 
@@ -690,4 +690,72 @@ fn cmd_status(db: Option<PathBuf>) -> personal_groktor::Result<()> {
     println!("Notes:     {notes}");
     println!("Labs:      {active} active, {completed} completed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::path::Path;
+
+    use super::write_published_line;
+
+    struct FailWrite(io::ErrorKind);
+
+    impl Write for FailWrite {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "write failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.0, "flush failed"))
+        }
+    }
+
+    struct Mem(Vec<u8>);
+
+    impl Write for Mem {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn broken_pipe_after_publish_is_ignored() {
+        let mut err = Mem(Vec::new());
+        write_published_line(
+            Path::new("/inbox/data.db"),
+            FailWrite(io::ErrorKind::BrokenPipe),
+            &mut err,
+        );
+        assert!(err.0.is_empty(), "{}", String::from_utf8_lossy(&err.0));
+    }
+
+    #[test]
+    fn other_stdout_errors_are_warnings_and_do_not_fail() {
+        let mut err = Mem(Vec::new());
+        write_published_line(
+            Path::new("/inbox/data.db"),
+            FailWrite(io::ErrorKind::StorageFull),
+            &mut err,
+        );
+        let text = String::from_utf8(err.0).unwrap();
+        assert!(text.contains("warning"), "{text}");
+        assert!(text.contains("published"), "{text}");
+        assert!(text.contains("/inbox/data.db"), "{text}");
+    }
+
+    #[test]
+    fn success_line_names_the_published_file() {
+        let mut out = Mem(Vec::new());
+        let mut err = Mem(Vec::new());
+        write_published_line(Path::new("/inbox/data.db"), &mut out, &mut err);
+        let text = String::from_utf8(out.0).unwrap();
+        assert_eq!(text, "Wrote warehouse snapshot to /inbox/data.db\n");
+        assert!(err.0.is_empty());
+    }
 }
